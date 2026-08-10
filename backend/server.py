@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -21,6 +22,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from anthills import Colony, Worker, WorkerContext
 from anthills.board import Pheromone, BoardEvent
 
+from anthills.board import BoardEvent as _BoardEvent
+
 from .agents import (
     LeadQualifier,
     Dispatcher,
@@ -28,10 +31,62 @@ from .agents import (
     JobCompleter,
     InvoiceProcessor,
 )
-from .ledger import Ledger, current_entry as _current_entry
+from .ledger import Ledger, LedgerEntry, current_entry as _current_entry
 
 
 ledger = Ledger()
+
+# ─── Persistence ──────────────────────────────────────────────────────────────
+# Files on disk for now. On AWS, swap _save / _load for S3 put/get calls:
+#   s3.put_object(Bucket=BUCKET, Key="ledger.json", Body=json.dumps(data))
+#   data = json.loads(s3.get_object(Bucket=BUCKET, Key="ledger.json")["Body"].read())
+
+DATA_DIR = Path(__file__).parent / "data"
+LEDGER_FILE = DATA_DIR / "ledger.json"
+BOARD_FILE  = DATA_DIR / "board.json"
+
+
+def save_state() -> None:
+    DATA_DIR.mkdir(exist_ok=True)
+    # Ledger — only save sealed entries (running ones are mid-flight and incomplete)
+    sealed = [asdict(e) for e in ledger.all() if e.status != "running"]
+    LEDGER_FILE.write_text(json.dumps(sealed, indent=2, default=str))
+    # Board — save the current pheromone snapshot
+    board_data = [serialize_pheromone(p) for p in colony.board.snapshot()]
+    BOARD_FILE.write_text(json.dumps(board_data, indent=2, default=str))
+    print(f"💾 Saved {len(sealed)} ledger entries and {len(board_data)} pheromones")
+
+
+def load_state() -> None:
+    # ── Ledger ──────────────────────────────────────────────────────────────
+    if LEDGER_FILE.exists():
+        raw = json.loads(LEDGER_FILE.read_text())
+        for d in raw:
+            entry = LedgerEntry(**d)
+            ledger._entries.append(entry)
+            ledger._by_id[entry.id] = entry
+        print(f"📂 Restored {len(raw)} ledger entries")
+
+    # ── Board ───────────────────────────────────────────────────────────────
+    # Reconstruct events directly — bypasses subscriptions so workers don't
+    # re-process already-handled pheromones.
+    if BOARD_FILE.exists():
+        raw = json.loads(BOARD_FILE.read_text())
+        for d in raw:
+            p = Pheromone(
+                id=d["id"],
+                type=d["type"],
+                payload=d["payload"],
+                intensity=d["intensity"],
+                deposited_by=d["deposited_by"],
+                deposited_at=datetime.fromisoformat(d["deposited_at"]),
+                ttl_seconds=d.get("ttl_seconds"),
+                trail_id=d.get("trail_id"),
+                metadata=d.get("metadata", {}),
+            )
+            event = _BoardEvent(event_type="deposit", pheromone_id=p.id, pheromone=p)
+            colony.board._events.append(event)
+        print(f"📂 Restored {len(raw)} board pheromones")
 
 
 # ─── Serialization ────────────────────────────────────────────────────────────
@@ -259,6 +314,8 @@ async def lifespan(app: FastAPI):
     colony, registered_workers = build_colony()
     colony_started_at = datetime.now(timezone.utc).isoformat()
 
+    load_state()  # restore ledger + board from last run
+
     asyncio.create_task(colony.run_async())
     print(f"✅ {colony.name} colony running — {len(registered_workers)} agents registered")
     print("   Workers:", ", ".join(w.name for w in registered_workers))
@@ -267,6 +324,7 @@ async def lifespan(app: FastAPI):
 
     if colony:
         colony.stop()
+        save_state()  # persist before exit
         print("🛑 Colony stopped")
 
 
@@ -368,8 +426,12 @@ async def verify_ledger():
 @app.post("/api/reset")
 async def reset():
     """Clear the board and ledger, broadcast a fresh snapshot to all clients."""
-    colony.board.clear()
+    # Clear only events/pheromones — not subscribers (workers listen via those)
+    colony.board._events.clear()
     ledger._entries.clear()
+    ledger._by_id.clear()
+    for f in (LEDGER_FILE, BOARD_FILE):
+        f.unlink(missing_ok=True)
     await manager.broadcast({
         "type": "board_snapshot",
         "data": {"pheromones": [], "events": []},
